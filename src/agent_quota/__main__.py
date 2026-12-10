@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from .desktop import install_launcher, installed_executable
 from .state import capture_claude
@@ -24,7 +25,53 @@ def main(argv: list[str] | None = None) -> int:
     capture.add_argument(
         "--then", help="Keep running your original Claude status-line command"
     )
+    collect = subparsers.add_parser(
+        "collect", help="Export quota from this environment's signed-in CLI"
+    )
+    collect.add_argument(
+        "provider", choices=("claude", "codex", "agy", "kiro", "copilot", "vibe")
+    )
+    collect.add_argument(
+        "--group-readable",
+        action="store_true",
+        help="Allow the output file's group to read quota (0640)",
+    )
+    collect.add_argument(
+        "--output", type=Path, required=True, help="Normalized quota JSON file"
+    )
+    collect.add_argument("--watch", action="store_true", help="Keep the file updated")
+    collect.add_argument(
+        "--interval",
+        type=int,
+        default=300,
+        help="Refresh interval in seconds (at least 30)",
+    )
     parsed = parser.parse_args(args)
+
+    if parsed.command == "collect":
+        from .collector import collect_once
+        from .providers import ProviderError
+
+        if parsed.interval < 30:
+            parser.error("--interval must be at least 30 seconds")
+        try:
+            while True:
+                try:
+                    collect_once(
+                        parsed.provider,
+                        parsed.output.expanduser().absolute(),
+                        group_readable=parsed.group_readable,
+                    )
+                except (ProviderError, OSError) as exc:
+                    print(str(exc), file=sys.stderr)
+                    if not parsed.watch:
+                        return 1
+                if not parsed.watch:
+                    return 0
+                time.sleep(parsed.interval)
+        except KeyboardInterrupt:
+            # A one-shot export that was interrupted did not write a new file.
+            return 0 if parsed.watch else 130
 
     if parsed.command == "capture-claude":
         payload = sys.stdin.buffer.read()

@@ -55,6 +55,9 @@ def test_popup_keeps_working_while_another_provider_is_blocked(tmp_path):
         app.exec()
         monitor.shutdown()
         assert stopped.is_set(), "The cancelled worker must exit before releasing the instance"
+        assert "Gemini Models" in labels, labels
+        assert "38.5% left" in labels, labels
+        assert "Claude and GPT models" in labels, labels
         assert "10% left" in labels, labels
         assert "Waiting for first update" in labels, labels
     """)
@@ -102,6 +105,314 @@ def test_open_refreshes_after_refill_and_failed_notifications_can_retry(tmp_path
             assert not _send_expiry_alert(ResetCredit("a" * 64, now + 800))
         finally:
             monitor.shutdown()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_claude_refresh_updates_account_quota_without_a_status_line(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    env["PATH"] = os.pathsep.join((str(tmp_path), env["PATH"]))
+    claude = tmp_path / "claude"
+    claude.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent("""\
+            import json
+            import os
+            import sys
+
+            if sys.argv[1:] == ["--version"]:
+                print("2.1.300 (Claude Code)")
+                sys.exit(0)
+            assert sys.argv[-1] == "/usage"
+            if os.getenv("SYNTHETIC_CLAUDE_FAILURE"):
+                raise SystemExit(1)
+            print(json.dumps({"type": "assistant", "usage_report": {
+                "rate_limits": {"limits": [
+                    {"kind": "session", "percent": 40, "resets_at": None},
+                    {"kind": "weekly_all", "percent": 25,
+                     "resets_at": "2030-01-01T15:00:00+00:00"},
+                    {"kind": "weekly_scoped", "percent": 80, "resets_at": None},
+                ]},
+            }}))
+            print(json.dumps({"type": "result", "subtype": "success",
+                              "is_error": False, "num_turns": 0, "local_command": "usage"}))
+        """)
+    )
+    claude.chmod(0o700)
+    script = textwrap.dedent("""
+        import os
+        import time
+        from PySide6.QtWidgets import QApplication
+        from agent_quota.app import Monitor
+        from agent_quota.state import capture_claude
+        from agent_quota.window import UsageWindow
+
+        app = QApplication([])
+        window = UsageWindow()
+        monitor = Monitor(window)
+        for provider in ("codex", "agy", "kiro", "copilot", "vibe"):
+            monitor.fetchers.pop(provider)
+        window.show()
+
+        def refresh():
+            window.refresh_requested.emit()
+            deadline = time.monotonic() + 3
+            while monitor.pending and time.monotonic() < deadline:
+                app.processEvents()
+                monitor.tick()
+                time.sleep(0.01)
+            assert not monitor.pending
+
+        try:
+            refresh()
+            capture_claude(b'{"rate_limits":{"seven_day":{"used_percentage":3}}}', time.time())
+            monitor.tick()
+            windows = [row.quota for row in window.cards["claude"].rows]
+            assert [(row.minutes, row.remaining, row.resets_at) for row in windows] == [
+                (300, 60, None), (10080, 75, 1893510000),
+            ]
+            os.environ["SYNTHETIC_CLAUDE_FAILURE"] = "1"
+            refresh()
+            # The capture replaces only the weekly window; the five-hour reading stays.
+            windows = [row.quota for row in window.cards["claude"].rows]
+            assert [(row.minutes, row.remaining) for row in windows] == [
+                (300, 60), (10080, 97),
+            ]
+        finally:
+            monitor.shutdown()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_multiple_accounts_have_independent_cards_refresh_errors_and_caches(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    script = textwrap.dedent("""
+        import time
+        from pathlib import Path
+        from PySide6.QtWidgets import QApplication, QLabel
+        from agent_quota.accounts import Account, defaults
+        from agent_quota.app import Monitor
+        from agent_quota.providers import ProviderError
+        from agent_quota.quota import FIVE_HOURS, Snapshot, Window
+        from agent_quota.state import read_snapshot
+        from agent_quota.window import UsageWindow
+
+        app = QApplication([])
+        accounts = (*defaults(), Account("codex-two", "codex", "Work",
+                                        config_dir=Path("/synthetic/codex-two")))
+        window = UsageWindow(accounts=defaults())
+        now = int(time.time())
+        fail_second = False
+        def first(*, cancel):
+            return Snapshot("codex", now, (Window("", FIVE_HOURS, 80, now+1200),))
+        def second(*, cancel):
+            if fail_second:
+                raise ProviderError("Synthetic second-account failure")
+            return Snapshot("codex", now, (Window("", FIVE_HOURS, 12, now+1200),))
+        monitor = Monitor(window, fetchers={"codex":first, "codex-two":second})
+        window.show()
+        def refresh():
+            monitor.refresh()
+            deadline = time.monotonic()+2
+            while monitor.pending and time.monotonic()<deadline:
+                app.processEvents()
+                monitor.tick()
+                time.sleep(.01)
+            assert not monitor.pending
+        try:
+            assert "codex-two" not in monitor.fetchers
+            monitor.set_accounts(accounts)
+            assert "codex-two" in monitor.attempted, "New accounts should refresh immediately"
+            deadline = time.monotonic()+2
+            while "codex-two" in monitor.pending and time.monotonic()<deadline:
+                app.processEvents()
+                monitor.tick()
+                time.sleep(.01)
+            assert window.cards["codex-two"].rows[0].quota.remaining == 12
+            refresh()
+            assert window.cards["codex"].rows[0].quota.remaining == 80
+            assert window.cards["codex-two"].rows[0].quota.remaining == 12
+            assert "Work" in [label.text() for label in window.cards["codex-two"].findChildren(QLabel)]
+            assert read_snapshot("codex", polled=True).windows[0].remaining == 80
+            assert read_snapshot("codex", polled=True, account_id="codex-two").windows[0].remaining == 12
+            fail_second = True
+            refresh()
+            assert window.cards["codex-two"].rows[0].quota.remaining == 12
+            assert "codex-two" in monitor.errors and "codex" not in monitor.errors
+            monitor.set_accounts(tuple(a for a in accounts if a.id != "codex-two"))
+            assert "codex-two" not in window.cards
+            assert read_snapshot("codex", polled=True, account_id="codex-two") is not None
+        finally:
+            monitor.shutdown()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_credit_based_providers_show_native_units_and_remaining_percentage(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    script = textwrap.dedent("""
+        import time
+        from PySide6.QtWidgets import QApplication,QLabel
+        from agent_quota.window import UsageWindow
+        from agent_quota.quota import parse_kiro_usage,parse_copilot
+        app=QApplication([])
+        window=UsageWindow()
+        now=int(time.time())
+        kiro=parse_kiro_usage("Estimated Usage | resets on 2027-01-01\\nCredits (12.5 of 1000 covered in plan), 1.25%",now)
+        window.cards["kiro"].display(kiro,"",now)
+        texts=[w.text() for w in window.cards["kiro"].findChildren(QLabel)]
+        assert "987.5 left" in texts,texts
+        assert "5-hour" not in texts,texts
+        copilot=parse_copilot({"quotaSnapshots":{"premium_interactions":{
+            "entitlementRequests":200,"usedRequests":30,"remainingPercentage":84.9,
+            "tokenBasedBilling":True,"resetDate":"2027-01-01T00:00:00Z"}}},now)
+        window.cards["copilot"].display(copilot,"",now)
+        texts=[w.text() for w in window.cards["copilot"].findChildren(QLabel)]
+        assert "84.9% left" in texts,texts
+        assert "Plan AI credits" in texts,texts
+        assert not any("Quota unavailable" in text for text in texts),texts
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cards_are_grouped_by_provider_with_current_sign_in_first(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    script = textwrap.dedent("""
+        from pathlib import Path
+        from PySide6.QtWidgets import QApplication
+        from agent_quota.accounts import Account, defaults
+        from agent_quota.window import UsageWindow
+        app = QApplication([])
+        extra_agy = Account("agy-two", "agy", "Second", snapshot_file=Path("/q/agy.json"))
+        extra_claude = Account("claude-two", "claude", "Second Claude", config_dir=Path("/q/claude"))
+        extra_codex = Account("codex-two", "codex", "Work", config_dir=Path("/q/codex"))
+        saved = (extra_agy, *defaults(), extra_codex, extra_claude)
+        window = UsageWindow(accounts=saved)
+        layout = window.cards_layout
+        shown = [layout.itemAt(i).widget() for i in range(layout.count())]
+        ids = {id(card): key for key, card in window.cards.items()}
+        assert [ids[id(card)] for card in shown] == [
+            "claude", "claude-two", "codex", "codex-two", "agy", "agy-two", "kiro",
+            "copilot", "vibe",
+        ], [ids[id(card)] for card in shown]
+        from PySide6.QtWidgets import QPushButton
+        default_buttons = [b.text() for b in window.cards["claude"].findChildren(QPushButton)]
+        second_buttons = [b.text() for b in window.cards["claude-two"].findChildren(QPushButton)]
+        assert "Copy Claude setup" in default_buttons and "Open Usage" in default_buttons
+        assert "Copy Claude setup" not in second_buttons and "Open Usage" in second_buttons
+        assert window.columns == 2
+        assert window.width() == 756
+        positions = [layout.getItemPosition(i)[:2] for i in range(layout.count())]
+        assert positions == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1), (4, 0)]
+        window.set_accounts((defaults()[0],))
+        window.refit()
+        assert window.columns == 1
+        assert window.width() == 398
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_dynamic_quota_colors_transition_from_green_to_red_and_tint_cards(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    script = textwrap.dedent("""
+        import time
+        from PySide6.QtWidgets import QApplication, QLabel, QProgressBar
+        from agent_quota.quota import FIVE_HOURS, WEEK, Snapshot, Window
+        from agent_quota.window import UsageWindow, quota_color
+
+        app = QApplication([])
+        full = quota_color(100)
+        mid = quota_color(50)
+        empty = quota_color(0)
+        assert full.green() > full.red()
+        assert mid.red() > 200 and mid.green() > 180
+        assert empty.red() > empty.green()
+        assert quota_color(150) == full
+        assert quota_color(-10) == empty
+        assert quota_color(75) != full and quota_color(75) != mid
+
+        window = UsageWindow()
+        now = int(time.time())
+        fresh_card = window.cards["claude"]
+        fresh_card.display(Snapshot("claude", now, (Window("", FIVE_HOURS, 95, now + 3600),)), "", now)
+        urgent_card = window.cards["codex"]
+        urgent_card.display(
+            Snapshot(
+                "codex",
+                now,
+                (Window("", FIVE_HOURS, 90, now + 3600), Window("", WEEK, 8, now + 86400)),
+            ),
+            "",
+            now,
+        )
+        neutral_card = window.cards["copilot"]
+        neutral_card.display(
+            Snapshot("copilot", now, (), notices=("Premium requests: Unlimited",)),
+            "",
+            now,
+        )
+
+        assert fresh_card.styleSheet()
+        assert urgent_card.styleSheet()
+        assert fresh_card.styleSheet() != urgent_card.styleSheet()
+        assert neutral_card.styleSheet() == ""
+
+        bars = urgent_card.findChildren(QProgressBar)
+        assert quota_color(90).name() in bars[0].styleSheet()
+        assert quota_color(8).name() in bars[1].styleSheet()
+        amounts = [w for w in urgent_card.findChildren(QLabel) if w.objectName() == "amount"]
+        assert quota_color(90).name() in amounts[0].styleSheet()
+        assert quota_color(8).name() in amounts[1].styleSheet()
     """)
     result = subprocess.run(
         [sys.executable, "-c", script],

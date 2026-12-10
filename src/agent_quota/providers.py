@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 from collections.abc import Awaitable, Callable
@@ -72,17 +73,18 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
             os.killpg(process.pid, signal.SIGKILL)
 
 
-async def _request(
+async def _request[T](
     argv: list[str],
     label: str,
-    exchange: Callable[[asyncio.subprocess.Process], Awaitable[dict[str, Any]]],
+    exchange: Callable[[asyncio.subprocess.Process], Awaitable[T]],
     timeout: float,
     cancel: Event | None,
     *,
     rpc: bool = False,
-) -> dict[str, Any]:
+    environment: dict[str, str] | None = None,
+) -> T:
     process: asyncio.subprocess.Process | None = None
-    work: asyncio.Future[dict[str, Any]] | None = None
+    work: asyncio.Future[T] | None = None
     try:
         if cancel is not None and cancel.is_set():
             raise ProviderError(f"{label} check cancelled")
@@ -95,6 +97,7 @@ async def _request(
                 stderr=asyncio.subprocess.DEVNULL if rpc else asyncio.subprocess.PIPE,
                 start_new_session=True,
                 limit=1024 * 1024,
+                env=environment,
             )
             work = asyncio.ensure_future(exchange(process))
             if cancel is not None:
@@ -186,18 +189,142 @@ async def _agy_exchange(process: asyncio.subprocess.Process) -> dict[str, Any]:
     return payload
 
 
-def fetch_codex(
-    *, binary: str | None = None, timeout: float = 10.0, cancel: Event | None = None
+async def _claude_version(
+    process: asyncio.subprocess.Process,
+) -> tuple[int, int, int]:
+    output, _ = await process.communicate()
+    version = re.match(rb"(\d+)\.(\d+)\.(\d+)(?:\s|$)", output)
+    if process.returncode or version is None:
+        raise ProviderError("Could not determine the Claude Code version")
+    return (int(version[1]), int(version[2]), int(version[3]))
+
+
+async def _claude_exchange(process: asyncio.subprocess.Process) -> dict[str, Any]:
+    output, stderr = await process.communicate()
+    events = [obj(json.loads(line)) for line in output.splitlines() if line.strip()]
+    result = next((event for event in events if event.get("type") == "result"), {})
+    if process.returncode or result.get("is_error"):
+        diagnostics = stderr.decode(errors="replace") + str(result.get("result", ""))
+        if _is_auth_error(diagnostics) or "please run /login" in diagnostics.casefold():
+            raise ProviderError("Claude Code authentication is required")
+        raise ProviderError("Claude Code could not report quota")
+    if (
+        result.get("subtype") != "success"
+        or result.get("local_command") != "usage"
+        or type(result.get("num_turns")) is not int
+        or result["num_turns"] != 0
+    ):
+        raise ProviderError("Claude Code returned an unexpected usage response")
+    for event in events:
+        if event.get("type") == "assistant" and (
+            report := obj(event.get("usage_report"))
+        ):
+            return report
+    raise ProviderError("Claude Code returned no structured usage report")
+
+
+def claude_command(
+    *arguments: str,
+    binary: str | None = None,
+    config_dir: Path | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    executable = _resolve_binary(binary, "claude", "Claude Code")
+    environment = None
+    if config_dir is not None:
+        if not config_dir.is_absolute():
+            raise ValueError("Account configuration directory must be absolute")
+        environment = os.environ.copy()
+        environment["CLAUDE_CONFIG_DIR"] = str(config_dir)
+        environment.pop("ANTHROPIC_API_KEY", None)
+        environment.pop("ANTHROPIC_AUTH_TOKEN", None)
+        environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    return [executable, *arguments], environment
+
+
+def fetch_claude(
+    *,
+    binary: str | None = None,
+    timeout: float = 12.0,
+    cancel: Event | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
+    version_argv, environment = claude_command(
+        "--version", binary=binary, config_dir=config_dir
+    )
+    usage_argv = [
+        version_argv[0],
+        "--print",
+        "--safe-mode",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "/usage",
+    ]
+
+    async def read_usage() -> dict[str, Any]:
+        version = await _request(
+            version_argv,
+            "Claude Code",
+            _claude_version,
+            timeout,
+            cancel,
+            environment=environment,
+        )
+        # Older CLIs may treat /usage as a prompt in print mode.
+        if version < (2, 1, 273):
+            raise ProviderError("Live refresh requires Claude Code 2.1.273 or later")
+        return await _request(
+            usage_argv,
+            "Claude Code",
+            _claude_exchange,
+            timeout,
+            cancel,
+            environment=environment,
+        )
+
+    return asyncio.run(read_usage())
+
+
+def codex_command(
+    *arguments: str,
+    binary: str | None = None,
+    config_dir: Path | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
     executable = _resolve_binary(binary, "codex", "Codex")
+    environment = None
+    argv = [executable]
+    if config_dir is not None:
+        if not config_dir.is_absolute():
+            raise ValueError("Account configuration directory must be absolute")
+        environment = os.environ.copy()
+        environment["CODEX_HOME"] = str(config_dir)
+        environment.pop("OPENAI_API_KEY", None)
+        environment.pop("CODEX_API_KEY", None)
+        argv.extend(["-c", 'cli_auth_credentials_store="file"'])
+    argv.extend(arguments)
+    return argv, environment
+
+
+def fetch_codex(
+    *,
+    binary: str | None = None,
+    timeout: float = 10.0,
+    cancel: Event | None = None,
+    config_dir: Path | None = None,
+) -> dict[str, Any]:
+    argv, environment = codex_command(
+        "app-server", "--listen", "stdio://", binary=binary, config_dir=config_dir
+    )
     return asyncio.run(
         _request(
-            [executable, "app-server", "--listen", "stdio://"],
+            argv,
             "Codex",
             _codex_exchange,
             timeout,
             cancel,
             rpc=True,
+            environment=environment,
         )
     )
 
@@ -213,5 +340,243 @@ def fetch_agy(
             _agy_exchange,
             timeout,
             cancel,
+        )
+    )
+
+
+async def _kiro_exchange(process: asyncio.subprocess.Process) -> str:
+    output, stderr = await process.communicate()
+    text = output.decode(errors="replace")
+    if process.returncode or not text.strip():
+        if _is_auth_error(stderr.decode(errors="replace")) or _is_auth_error(text):
+            raise ProviderError("Kiro CLI authentication is required")
+        raise ProviderError("Kiro CLI could not report quota")
+    return text
+
+
+def fetch_kiro(
+    *, binary: str | None = None, timeout: float = 15.0, cancel: Event | None = None
+) -> str:
+    executable = _resolve_binary(binary, "kiro-cli", "Kiro")
+    return asyncio.run(
+        _request(
+            # kiro-cli 3.9 sends /usage to the model on its default v3 engine; V2
+            # still runs it as the client-side usage command.
+            [
+                executable,
+                "--v2",
+                "chat",
+                "--no-interactive",
+                "--trust-tools=",
+                "/usage",
+            ],
+            "Kiro CLI",
+            _kiro_exchange,
+            timeout,
+            cancel,
+        )
+    )
+
+
+# Runs under Vibe's own Python, so the API key is found the way Vibe finds it (the
+# environment, then Vibe's .env file, then the system keyring) and never reaches
+# Agent Quota. It reads the same billing endpoints as Vibe's own plan and budget
+# display and prints one JSON object: the response bodies, or an error code.
+_VIBE_BILLING = r"""
+import json, os, sys, urllib.error, urllib.request
+from contextlib import closing
+
+def finish(**result):
+    sys.stdout.write(json.dumps(result))
+    raise SystemExit(0)
+
+def keyring_locked():
+    # Reading a key from a locked keyring asks to unlock it, on every refresh.
+    try:
+        import secretstorage
+        with closing(secretstorage.dbus_init()) as connection:
+            return secretstorage.Collection(connection).is_locked()
+    except Exception:
+        return False
+
+try:
+    from vibe.core.config import load_dotenv_values
+    from vibe.utils.api_keys import resolve_api_key, uses_cli_oidc_credential
+except Exception:
+    finish(error="unsupported")
+try:
+    load_dotenv_values()
+    if uses_cli_oidc_credential("MISTRAL_API_KEY"):
+        finish(error="browser-sign-in")
+    if not os.environ.get("MISTRAL_API_KEY") and keyring_locked():
+        finish(error="keyring")
+    key = resolve_api_key("MISTRAL_API_KEY")
+except Exception:
+    finish(error="keyring")
+if not key:
+    finish(error="auth")
+bodies, statuses = {}, {}
+for name in ("subscription", "budget"):
+    request = urllib.request.Request(
+        "https://api.mistral.ai/v1/billing/" + name,
+        headers={
+            "Authorization": "Bearer " + key,
+            "Accept": "application/json",
+            "User-Agent": "agent-quota",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            bodies[name] = json.loads(response.read(1_048_576))
+    except urllib.error.HTTPError as error:
+        statuses[name] = error.code
+    except Exception:
+        finish(error="network")
+finish(bodies=bodies, statuses=statuses)
+"""
+
+_VIBE_ERRORS = {
+    "unsupported": "This Mistral Vibe version cannot report its budget",
+    "browser-sign-in": "Vibe budget needs an API key sign-in (run vibe --setup)",
+    "keyring": "Unlock the system keyring so Vibe's API key can be read",
+    "auth": "Mistral Vibe authentication is required",
+    "network": "Could not reach Mistral to read the Vibe budget",
+}
+
+
+def _vibe_python(binary: str | None) -> str:
+    """The Python interpreter that runs the vibe launcher script."""
+    launcher = Path(_resolve_binary(binary, "vibe", "Mistral Vibe")).resolve()
+    try:
+        with launcher.open("rb") as handle:
+            first = handle.readline(512)
+    except OSError:
+        first = b""
+    words = first[2:].decode(errors="replace").split() if first[:2] == b"#!" else []
+    if len(words) > 1 and Path(words[0]).name == "env":
+        words = [shutil.which(words[-1]) or ""]
+    for candidate in (*words[:1], str(launcher.parent / "python")):
+        if (
+            candidate
+            and Path(candidate).is_absolute()
+            and os.access(candidate, os.X_OK)
+        ):
+            return candidate
+    raise ProviderError("Could not find the Python that runs Mistral Vibe")
+
+
+async def _vibe_exchange(process: asyncio.subprocess.Process) -> dict[str, Any]:
+    output, _ = await process.communicate()
+    try:
+        payload = obj(json.loads(output))
+    except (UnicodeError, ValueError):
+        payload = {}
+    if process.returncode or not payload:
+        raise ProviderError("Mistral Vibe could not report its budget")
+    if (code := payload.get("error")) is not None:
+        raise ProviderError(
+            _VIBE_ERRORS.get(code, "Mistral Vibe could not report its budget")
+        )
+    bodies, statuses = obj(payload.get("bodies")), obj(payload.get("statuses"))
+    if 401 in statuses.values():
+        raise ProviderError("Mistral Vibe authentication is required")
+    budget_status = statuses.get("budget")
+    # 403 is a key without permission to see usage; Vibe then shows no budget.
+    if budget_status not in (None, 403) or (
+        budget_status is None and not isinstance(bodies.get("budget"), dict)
+    ):
+        raise ProviderError("Mistral could not report the Vibe budget")
+    return {
+        "subscription": obj(bodies.get("subscription")),
+        "budget": obj(bodies.get("budget")),
+        "budget_forbidden": budget_status == 403,
+    }
+
+
+def fetch_vibe(
+    *, binary: str | None = None, timeout: float = 20.0, cancel: Event | None = None
+) -> dict[str, Any]:
+    python = _vibe_python(binary)
+    return asyncio.run(
+        _request(
+            [python, "-I", "-c", _VIBE_BILLING],
+            "Mistral Vibe",
+            _vibe_exchange,
+            timeout,
+            cancel,
+        )
+    )
+
+
+async def _copilot_result(
+    stdout: asyncio.StreamReader, expected_id: int
+) -> dict[str, Any]:
+    while True:
+        try:
+            header = await stdout.readuntil(b"\r\n\r\n")
+            lengths = [
+                int(line.split(b":", 1)[1])
+                for line in header.split(b"\r\n")
+                if line.lower().startswith(b"content-length:")
+            ]
+            if len(lengths) != 1 or not 0 < lengths[0] <= 1_048_576:
+                raise ValueError("Invalid frame size")
+            event = obj(json.loads(await stdout.readexactly(lengths[0])))
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+            ValueError,
+            UnicodeError,
+        ):
+            raise ProviderError(
+                "GitHub Copilot returned malformed quota data"
+            ) from None
+        if type(event.get("id")) is not int or event["id"] != expected_id:
+            continue
+        if (error := event.get("error")) is not None:
+            if obj(error).get("code") in (401, 403) or _is_auth_error(error):
+                raise ProviderError("GitHub Copilot authentication is required")
+            raise ProviderError("GitHub Copilot rejected the quota request")
+        if isinstance(result := event.get("result"), dict):
+            return result
+        raise ProviderError("GitHub Copilot returned an invalid quota response")
+
+
+async def _copilot_exchange(process: asyncio.subprocess.Process) -> dict[str, Any]:
+    if process.stdin is None or process.stdout is None:
+        raise ProviderError("Could not open the GitHub Copilot connection")
+    for request_id, method in ((1, "connect"), (2, "account.getQuota")):
+        message = json.dumps(
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": {}}
+        ).encode()
+        process.stdin.write(
+            f"Content-Length: {len(message)}\r\n\r\n".encode() + message
+        )
+        await process.stdin.drain()
+        result = await _copilot_result(process.stdout, request_id)
+        if request_id == 1 and result.get("ok") is not True:
+            raise ProviderError("GitHub Copilot could not open the quota connection")
+    return result
+
+
+def fetch_copilot(
+    *, binary: str | None = None, timeout: float = 15.0, cancel: Event | None = None
+) -> dict[str, Any]:
+    executable = _resolve_binary(binary, "copilot", "GitHub Copilot")
+    return asyncio.run(
+        _request(
+            [
+                executable,
+                "--headless",
+                "--stdio",
+                "--no-auto-update",
+                "--log-level",
+                "none",
+            ],
+            "GitHub Copilot",
+            _copilot_exchange,
+            timeout,
+            cancel,
+            rpc=True,
         )
     )

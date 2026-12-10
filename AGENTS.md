@@ -1,6 +1,6 @@
 # Agent Quota
 
-Agent Quota is a local Linux tray app for Claude Code, Codex, and Google Antigravity. The popup shows five-hour and weekly quota remaining, refill times, and available Codex resets. Ubuntu GNOME is the primary desktop target.
+Agent Quota is a local Linux tray app for Claude Code, Codex, Google Antigravity, Kiro CLI, GitHub Copilot, and Mistral Vibe. The popup shows quota remaining in each provider's native units, refill dates/times, and available Codex resets. Ubuntu GNOME is the primary desktop target.
 
 ## Development
 
@@ -14,6 +14,17 @@ Agent Quota is a local Linux tray app for Claude Code, Codex, and Google Antigra
 - Antigravity uses its built-in `agy -p /usage --output-format json` command. Prefer structured quota buckets and keep the text report fallback.
 - Claude Code sends quota fields through the opt-in `capture-claude` status-line helper. Preserve an existing status-line command when offering setup. Claude's redeemable resets are available through its Usage page.
 - Use existing CLI sign-ins. Keep normalized snapshots and alert history in the user's XDG state directory. Use synthetic provider payloads in committed tests and logs.
+- Kiro uses the native noninteractive `/usage` command. Preserve plan-credit counters and date-only resets without inventing a time zone.
+- Mistral Vibe has no noninteractive usage command. Run the billing read under the `vibe` launcher's own Python so Vibe resolves the API key, read `/v1/billing/subscription` and `/v1/billing/budget`, and show only `vibe_budget`. Report failures with fixed messages, never subprocess output.
+- Copilot uses headless stdio JSON-RPC `connect` followed by `account.getQuota`, without model sessions. Respect token-based AI credits versus legacy requests, reported remaining percentages, unlimited entitlement and missing values.
+
+## Multiple accounts
+
+- Keep the default provider IDs and legacy state paths for existing current-sign-in connections. Additional account IDs own separate snapshots, errors and notification histories.
+- Additional Codex accounts use a child-process-only `CODEX_HOME` and file credential storage for both login and quota reads. Do not change the shell's environment or the usual CLI sign-in.
+- Additional Claude Code accounts use a child-process-only `CLAUDE_CONFIG_DIR` (with API key/token overrides stripped) for both `claude auth login --claudeai` and `/usage` reads. Do not change the shell's environment or the usual CLI sign-in.
+- Antigravity's shared local login has no verified independent account selector. Use a normalized quota-file collector from a separate sign-in environment for additional accounts; do not duplicate the active login under a second account label.
+- Quota-file reads must preserve the original observation timestamp. Removing a monitored account must not delete credentials or cached quota files.
 
 ## Verification
 
