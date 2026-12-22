@@ -12,10 +12,11 @@ Agent Quota is a local Linux tray app for Claude Code, Codex, Google Antigravity
 
 - Codex uses the local App Server's `account/rateLimits/read` request. Use the reported reset count and expiry details for badges and notifications.
 - Antigravity uses its built-in `agy -p /usage --output-format json` command. Prefer structured quota buckets and keep the text report fallback.
-- Claude Code sends quota fields through the opt-in `capture-claude` status-line helper. Preserve an existing status-line command when offering setup. Claude's redeemable resets are available through its Usage page.
+- Claude Code sends quota fields through the opt-in `capture-claude` status-line helper. Preserve an existing status-line command when offering setup. Claude's redeemable resets are used through its Usage page; the usage report omits them.
+- Claude promotions come from the notices Claude Code caches in each account's `.claude.json`. Match them by shape and active dates, because feature names change per campaign. Store only the offer text and dates, and never state that a reset is unused.
 - Use existing CLI sign-ins. Keep normalized snapshots and alert history in the user's XDG state directory. Use synthetic provider payloads in committed tests and logs.
 - Kiro uses the native noninteractive `/usage` command. Preserve plan-credit counters and date-only resets without inventing a time zone.
-- Mistral Vibe has no noninteractive usage command. Run the billing read under the `vibe` launcher's own Python so Vibe resolves the API key, read `/v1/billing/subscription` and `/v1/billing/budget`, and show only `vibe_budget`. Report failures with fixed messages, never subprocess output.
+- Mistral Vibe has no noninteractive usage command. Run the billing read under the `vibe` launcher's own Python so Vibe resolves the API key or browser sign-in, let Vibe's own code renew browser tokens, read `/v1/billing/subscription` and `/v1/billing/budget`, and show only `vibe_budget`. Report failures with fixed messages, never subprocess output.
 - Copilot uses headless stdio JSON-RPC `connect` followed by `account.getQuota`, without model sessions. Respect token-based AI credits versus legacy requests, reported remaining percentages, unlimited entitlement and missing values.
 
 ## Multiple accounts

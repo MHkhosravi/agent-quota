@@ -5,9 +5,10 @@ Kiro CLI, GitHub Copilot, and Mistral Vibe. Time-window quotas show remaining
 percentages and refill times; Kiro and Copilot show their reported credit or
 request allowance, and Vibe its monthly budget.
 Codex also shows redeemable resets and sends one desktop alert per confirmed
-reset within 24 hours of expiry.
+reset within 24 hours of expiry. Temporary extras, such as a doubled-usage period
+or a gifted reset, appear on the card of each account that has them.
 
-![Agent Quota tray popup showing demo quotas for Claude Code, Codex, and Antigravity](docs/agent-quota-preview.png)
+![Agent Quota tray popup showing demo quotas, promotions, and a gifted reset](docs/agent-quota-preview.png)
 
 *Demo data.*
 
@@ -33,13 +34,35 @@ minutes, and when you select **Refresh**. The last successful reading remains
 visible when a provider is temporarily unavailable. Quota bars age independently
 after their scheduled refill. Cards arrange in a two-column grid when multiple
 accounts are monitored, with dynamic green-to-red colors on bars, percentages,
-and card borders reflecting quota remaining.
+and card borders reflecting quota remaining. Five-hour, weekly, and monthly bars
+carry a marker for now at the share of the period's time that is left, and the
+line above gives the elapsed time (for example `3h 6m of 5h`, `day 3 of 7`, or
+`day 15 of 31`). Because the bars show quota remaining, a bar that reaches
+past the marker is lasting longer than the period. When a fresh window or monthly
+allowance is close to resetting with at least 15% unused (under 30 minutes for
+5-hour windows, or under 24 hours for weekly and monthly quotas), the tray icon
+pulses with a glow, its tooltip lists the affected accounts, and matching cards
+show a **Use before reset** badge.
 
 Antigravity displays the five-hour and weekly quotas for each model group.
 
+### Promotions and gifted resets
+
+Each refresh looks for active extras and removes them when they end:
+
+- **Claude Code:** the offers that Claude Code caches for each signed-in account,
+  such as extra usage or a free limit reset, with their end dates. Claude does not
+  report whether a reset was used, so it stays listed until its deadline. Select
+  **Usage** on the card to use it.
+- **Codex:** redeemable resets and their expiry. Codex reports no other promotions.
+- **Kiro CLI:** bonus credits, when its usage report lists them.
+
+The Antigravity, GitHub Copilot, and Mistral Vibe usage reports that the app reads
+have no known promotion fields, so check those accounts directly.
+
 ## Monitor multiple accounts
 
-Open **Manage accounts** in the popup or tray menu. The initial provider cards use
+Open **Accounts** in the popup or **Manage accounts** in the tray menu. The initial provider cards use
 each CLI's **current sign-in**. Switching a CLI's active account changes that
 card's source.
 
@@ -117,14 +140,14 @@ Native polling has been checked with Kiro CLI 3.9.0 and Copilot CLI 1.0.121.
 Vibe has no noninteractive usage command, so Agent Quota reads the same
 Mistral billing endpoints that Vibe uses for its own plan and budget display:
 `/v1/billing/subscription` and `/v1/billing/budget`. The request runs under
-the Python interpreter of the installed `vibe` command, which finds the API key
-the way Vibe does: the environment, then `~/.vibe/.env`, then the system
-keyring. The key is not read by Agent Quota itself and is not stored. The card
+the Python interpreter of the installed `vibe` command, which finds the sign-in
+the way Vibe does: a browser sign-in, or an API key from the environment, then
+`~/.vibe/.env`, then the system keyring. The credential is not read by Agent Quota
+itself and is not stored; Vibe renews a browser sign-in itself. The card
 shows the monthly Vibe allowance in the reported currency, the plan, and the
 reset time. Usage past the allowance shows 0% left, with a note when
 pay-as-you-go is on. A key without permission to see usage gets a note instead
-of a budget. Browser (OIDC) sign-in is not supported yet; sign in with an API
-key using `vibe --setup`. Checked with Vibe 3.2.1.
+of a budget. Checked with Vibe 3.2.7.
 
 Account names and connection paths are stored in
 `${XDG_CONFIG_HOME:-~/.config}/agent-quota/accounts.json`. Extra accounts keep
@@ -143,10 +166,10 @@ and [Copilot account quota](https://docs.github.com/en/copilot/how-tos/copilot-s
 Claude Code 2.1.273 or later provides account quota through the structured
 `/usage` report. The command runs without a model turn, so Agent Quota can refresh
 while Claude Code is idle. Agent Quota shows quota remaining, while Claude's
-Usage screen shows quota used. **Open Usage** opens Claude's account Usage page.
+Usage screen shows quota used. **Usage** opens Claude's account Usage page.
 
-To enable status-line capture as a fallback, select **Copy Claude setup** and
-merge the copied `statusLine` entry into `~/.claude/settings.json`. Claude Code
+To enable status-line capture as a fallback, open **Accounts**, select
+**Copy Claude setup**, and merge the copied `statusLine` entry into `~/.claude/settings.json`. Claude Code
 sends quota data through its terminal status line after an API response.
 
 The copied setup preserves an existing user status line. If a project overrides

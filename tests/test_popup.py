@@ -336,10 +336,10 @@ def test_cards_are_grouped_by_provider_with_current_sign_in_first(tmp_path):
             "copilot", "vibe",
         ], [ids[id(card)] for card in shown]
         from PySide6.QtWidgets import QPushButton
-        default_buttons = [b.text() for b in window.cards["claude"].findChildren(QPushButton)]
-        second_buttons = [b.text() for b in window.cards["claude-two"].findChildren(QPushButton)]
-        assert "Copy Claude setup" in default_buttons and "Open Usage" in default_buttons
-        assert "Copy Claude setup" not in second_buttons and "Open Usage" in second_buttons
+        for key in ("claude", "claude-two"):
+            buttons = [b.text() for b in window.cards[key].findChildren(QPushButton)]
+            assert buttons == ["Usage ↗"], buttons
+        assert not window.cards["codex"].findChildren(QPushButton)
         assert window.columns == 2
         assert window.width() == 756
         positions = [layout.getItemPosition(i)[:2] for i in range(layout.count())]
@@ -408,11 +408,180 @@ def test_dynamic_quota_colors_transition_from_green_to_red_and_tint_cards(tmp_pa
         assert neutral_card.styleSheet() == ""
 
         bars = urgent_card.findChildren(QProgressBar)
-        assert quota_color(90).name() in bars[0].styleSheet()
-        assert quota_color(8).name() in bars[1].styleSheet()
+        assert bars[0].color == quota_color(90)
+        assert bars[1].color == quota_color(8)
         amounts = [w for w in urgent_card.findChildren(QLabel) if w.objectName() == "amount"]
         assert quota_color(90).name() in amounts[0].styleSheet()
         assert quota_color(8).name() in amounts[1].styleSheet()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_expiring_unused_quota_shows_card_badge_and_animates_tray_glow(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    script = textwrap.dedent("""
+        import time
+        from PySide6.QtWidgets import QApplication
+        from agent_quota.app import Monitor, TrayGlow
+        from agent_quota.quota import FIVE_HOURS, Snapshot, Window
+        from agent_quota.window import UsageWindow, tray_icon
+
+        class FakeTray:
+            def __init__(self, icon):
+                self.icons = [icon]
+                self.tooltip = "Agent Quota"
+            def setIcon(self, icon):
+                self.icons.append(icon)
+            def setToolTip(self, text):
+                self.tooltip = text
+            def toolTip(self):
+                return self.tooltip
+
+        app = QApplication([])
+        calm = tray_icon()
+        glowing = tray_icon(glow=1.0)
+        assert calm.pixmap(48, 48).toImage() != glowing.pixmap(48, 48).toImage()
+
+        window = UsageWindow()
+        monitor = Monitor(window, fetchers={})
+        tray = FakeTray(calm)
+        glow = TrayGlow(tray, calm)
+        monitor.expiring_changed.connect(glow.update)
+        now = int(time.time())
+        try:
+            # Popup stays hidden; tray glow still activates on tick.
+            monitor.snapshots["claude"] = Snapshot(
+                "claude", now, (Window("", FIVE_HOURS, 65, now + 15 * 60),)
+            )
+            monitor.tick()
+            assert glow.active is True
+            assert glow.timer.isActive()
+            assert "Use before reset" in tray.tooltip
+            assert "Claude Code" in tray.tooltip
+            before = len(tray.icons)
+            glow._step()
+            assert len(tray.icons) == before + 1
+
+            # Card shows the expiring badge when rendered.
+            monitor.render()
+            badge = window.cards["claude"].expiring_badge
+            assert not badge.isHidden()
+            assert "Use before reset" in badge.text()
+
+            # Clearing the expiring window stops the glow and restores base icon.
+            monitor.snapshots["claude"] = Snapshot(
+                "claude", now, (Window("", FIVE_HOURS, 65, now + 3 * 3600),)
+            )
+            monitor.tick()
+            monitor.render()
+            assert glow.active is False
+            assert not glow.timer.isActive()
+            assert tray.tooltip == "Agent Quota"
+            assert badge.isHidden()
+        finally:
+            glow.stop()
+            monitor.shutdown()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_quota_bars_mark_now_in_the_window(tmp_path):
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_STATE_HOME=str(tmp_path))
+    script = textwrap.dedent("""
+        import time
+        from datetime import UTC, datetime
+        from PySide6.QtGui import QColor
+        from agent_quota.quota import FIVE_HOURS, WEEK, CreditBalance, Snapshot, Window
+        from PySide6.QtWidgets import QApplication
+        from agent_quota.window import QuotaBar, UsageWindow
+
+        app = QApplication([])
+        window = UsageWindow()
+        now = int(datetime(2026, 12, 15, 21, 0, tzinfo=UTC).timestamp())
+        card = window.cards["claude"]
+        card.display(Snapshot("claude", now, (
+            Window("", FIVE_HOURS, 35, now + 6_840),  # 3h 6m elapsed.
+            Window("", WEEK, 66, now + 4 * 86_400 + 3_600),  # Day 3 of 7.
+            Window("", FIVE_HOURS, 50, None),
+        )), "", now)
+
+        jan_utc = int(datetime(2027, 1, 1, 0, 0, tzinfo=UTC).timestamp())
+        kiro = window.cards["kiro"]
+        kiro.display(Snapshot("kiro", now, (), balances=(
+            CreditBalance("Plan credits", 100, 1000, reset_date="2027-01-01"),
+            CreditBalance("No reset", 10, 100),
+        )), "", now)
+        copilot = window.cards["copilot"]
+        copilot.display(Snapshot("copilot", now, (), balances=(
+            CreditBalance("Plan AI credits", 30, 200, remaining_percent=85.0, resets_at=jan_utc),
+        )), "", now)
+        vibe = window.cards["vibe"]
+        vibe.display(Snapshot("vibe", now, (), balances=(
+            CreditBalance("Monthly allowance", 10, 40, unit="USD", remaining_percent=75.0, resets_at=jan_utc),
+        )), "", now)
+
+        window.show()
+        app.processEvents()
+        session, week, unknown = (row.bar for row in card.rows)
+        assert session.pace.label == "Now: 3h 6m of 5h", session.pace
+        assert week.pace.label == "Now: day 3 of 7", week.pace
+        assert unknown.pace is None and unknown.height() == QuotaBar.GROOVE
+        assert session.height() > QuotaBar.GROOVE
+
+        image = session.grab().toImage()
+        marker = round(6_840 / 18_000 * session.width())
+        assert image.pixelColor(marker, 6) == QColor("#edf0fa")
+        assert image.pixelColor(marker + 8, 6) != QColor("#edf0fa")
+
+        # Monthly balance providers (Kiro, Copilot, Vibe) also draw a Now marker.
+        kiro_bar, kiro_unpaced = (row.bar for row in kiro.rows)
+        copilot_bar = copilot.rows[0].bar
+        vibe_bar = vibe.rows[0].bar
+        assert kiro_bar.pace is not None and kiro_bar.pace.label.startswith("Now: day ")
+        assert kiro_bar.pace.label.endswith(" of 31"), kiro_bar.pace
+        assert kiro_bar.height() > QuotaBar.GROOVE
+        assert kiro_unpaced.pace is None and kiro_unpaced.height() == QuotaBar.GROOVE
+        assert copilot_bar.pace.label == "Now: day 15 of 31", copilot_bar.pace
+        assert vibe_bar.pace.label == "Now: day 15 of 31", vibe_bar.pace
+        for bar in (kiro_bar, copilot_bar, vibe_bar):
+            bar_image = bar.grab().toImage()
+            x = round((1.0 - bar.pace.elapsed) * bar.width())
+            assert bar_image.pixelColor(x, 6) == QColor("#edf0fa")
+
+        # The elapsed time sits on the existing text line, not under the bar.
+        assert "day 15 of 31" in vibe.rows[0].timer.text(), vibe.rows[0].timer.text()
+        assert "3h 6m of 5h" in card.rows[0].timer.text(), card.rows[0].timer.text()
+        assert session.height() == QuotaBar.GROOVE + 2 * QuotaBar.OVERHANG
+
+        # The marker disappears once the window or monthly period has reset.
+        card.tick(now + 7_000)
+        assert session.pace is None and week.pace is not None
+        copilot.tick(jan_utc)
+        vibe.tick(jan_utc)
+        kiro.tick(int(datetime(2027, 1, 2, 12, 0, tzinfo=UTC).timestamp()))
+        assert copilot_bar.pace is None
+        assert vibe_bar.pace is None
+        assert kiro_bar.pace is None
     """)
     result = subprocess.run(
         [sys.executable, "-c", script],

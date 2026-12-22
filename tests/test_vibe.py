@@ -143,7 +143,7 @@ def test_exchange_returns_bodies_and_flags_forbidden_budget():
     [
         ({"error": "auth"}, 0, "authentication is required"),
         ({"error": "keyring"}, 0, "Unlock the system keyring"),
-        ({"error": "browser-sign-in"}, 0, "API key sign-in"),
+        ({"error": "browser-sign-in"}, 0, "Update Mistral Vibe"),
         ({"error": "unsupported"}, 0, "version cannot report"),
         ({"error": "network"}, 0, "Could not reach Mistral"),
         ({"error": "something new"}, 0, "could not report its budget"),

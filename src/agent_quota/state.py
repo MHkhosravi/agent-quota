@@ -11,8 +11,10 @@ from typing import Any
 
 from .quota import (
     FIVE_HOURS,
+    PROMOTION_KINDS,
     WEEK,
     CreditBalance,
+    Promotion,
     Provider,
     ResetCredit,
     Snapshot,
@@ -54,7 +56,7 @@ def write_atomic(path: Path, contents: str, mode: int = 0o600) -> None:
             pending.unlink(missing_ok=True)
 
 
-def _read_object(path: Path) -> dict[str, Any]:
+def read_object(path: Path) -> dict[str, Any]:
     try:
         # O_NONBLOCK keeps a FIFO from blocking the open; only regular files are read.
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -99,7 +101,7 @@ def read_snapshot(
 
 
 def read_snapshot_file(path: Path, provider: Provider) -> Snapshot | None:
-    data = _read_object(path)
+    data = read_object(path)
     observed = data.get("observed_at")
     if data.get("provider") != provider or observed is None or epoch(observed) is None:
         return None
@@ -160,6 +162,16 @@ def read_snapshot_file(path: Path, provider: Provider) -> Snapshot | None:
         if isinstance(notices, list)
         else ()
     )
+    promotions = tuple(
+        Promotion(
+            row["kind"], row["title"], epoch(row.get("ends_at")), row["detail"][:240]
+        )
+        for row in rows(data.get("promotions"))
+        if row.get("kind") in PROMOTION_KINDS
+        and isinstance(row.get("title"), str)
+        and 0 < len(row["title"]) <= 80
+        and isinstance(row.get("detail"), str)
+    )
     if not windows and count is None and not balances and not notices:
         return None
     return Snapshot(
@@ -170,6 +182,7 @@ def read_snapshot_file(path: Path, provider: Provider) -> Snapshot | None:
         tuple(credits),
         tuple(balances),
         notices,
+        promotions,
     )
 
 
@@ -207,7 +220,7 @@ def notify_expiring(
     path = account_state_dir(account_id) / "notified.json"
     seen = {
         key: expiry
-        for key, value in _read_object(path).items()
+        for key, value in read_object(path).items()
         if (expiry := epoch(value)) is not None and expiry > now
     }
     sent = 0

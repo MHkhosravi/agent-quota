@@ -1,10 +1,11 @@
 """Export quota from a collector with its own CLI sign-in."""
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import time
 
+from .promotions import read_claude_promotions
 from .providers import (
     ProviderError,
     fetch_agy,
@@ -40,7 +41,10 @@ def collect_once(
     elif provider == "vibe":
         snapshot = parse_vibe(fetch_vibe(), time())
     else:
-        snapshot = parse_claude_usage(fetch_claude(), time())
+        report, now = fetch_claude(), time()
+        snapshot = replace(
+            parse_claude_usage(report, now), promotions=read_claude_promotions(now)
+        )
     if (
         not snapshot.windows
         and not snapshot.balances

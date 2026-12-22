@@ -4,9 +4,10 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -27,6 +28,7 @@ from .accounts import (
     new_file_account,
     save_accounts,
 )
+from .desktop import claude_setup, installed_executable
 from .providers import ProviderError, claude_command, codex_command
 from .window import STYLESHEET, button, label
 
@@ -75,6 +77,11 @@ class AccountsDialog(QDialog):
         restore = QHBoxLayout()
         self.restore_button = button("Restore current sign-ins", self.restore_defaults)
         restore.addWidget(self.restore_button)
+        self.setup_button = button("Copy Claude setup", self._copy_claude_setup)
+        self.setup_button.setToolTip(
+            "Copy the optional status-line settings for ~/.claude/settings.json"
+        )
+        restore.addWidget(self.setup_button)
         restore.addStretch()
         panel.addLayout(restore)
         self.details = label("", "meta")
@@ -105,6 +112,11 @@ class AccountsDialog(QDialog):
         self.process.errorOccurred.connect(self._login_error)
         self.rejected.connect(self.cancel_login)
         self._populate()
+
+    def _copy_claude_setup(self) -> None:
+        QApplication.clipboard().setText(claude_setup(installed_executable()))
+        self.setup_button.setText("Copied")
+        QTimer.singleShot(1400, lambda: self.setup_button.setText("Copy Claude setup"))
 
     def _selected(self) -> Account | None:
         index = self.list.currentRow()

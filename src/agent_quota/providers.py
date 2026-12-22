@@ -52,7 +52,7 @@ async def _drain(stream: asyncio.StreamReader | None) -> None:
             pass
 
 
-async def _stop(process: asyncio.subprocess.Process) -> None:
+async def _stop(process: asyncio.subprocess.Process, grace: float = 0.4) -> None:
     if process.stdin is not None:
         process.stdin.close()
     with suppress(ProcessLookupError):
@@ -62,7 +62,7 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
         _drain(process.stdout), _drain(process.stderr), process.wait()
     )
     try:
-        await asyncio.wait_for(asyncio.shield(drained), timeout=0.4)
+        await asyncio.wait_for(asyncio.shield(drained), timeout=grace)
     except TimeoutError:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -82,6 +82,7 @@ async def _request[T](
     *,
     rpc: bool = False,
     environment: dict[str, str] | None = None,
+    grace: float = 0.4,
 ) -> T:
     process: asyncio.subprocess.Process | None = None
     work: asyncio.Future[T] | None = None
@@ -116,7 +117,7 @@ async def _request[T](
             await asyncio.gather(work, return_exceptions=True)
         if process is not None:
             with suppress(TimeoutError, OSError):
-                await _stop(process)
+                await _stop(process, grace)
 
 
 async def _send(stdin: asyncio.StreamWriter, message: dict[str, Any]) -> None:
@@ -168,13 +169,28 @@ async def _codex_exchange(process: asyncio.subprocess.Process) -> dict[str, Any]
 
 
 async def _agy_exchange(process: asyncio.subprocess.Process) -> dict[str, Any]:
-    output, stderr = await process.communicate()
+    if process.stdout is None or process.stderr is None:
+        raise ProviderError("Could not open the Antigravity connection")
+    errors = asyncio.ensure_future(process.stderr.read())
+    output = b""
+    payload: dict[str, Any] = {}
     try:
-        payload = obj(json.loads(output))
-    except (UnicodeError, ValueError):
-        payload = {}
+        # agy stays open for seconds after its report, so stop at the complete JSON.
+        while chunk := await process.stdout.read(65_536):
+            output += chunk
+            if len(output) > 1_048_576:
+                raise ProviderError("Antigravity could not report quota")
+            with suppress(UnicodeError, ValueError):
+                payload = obj(json.loads(output))
+                break
+        finished = payload.get("status") == "SUCCESS"
+        if not finished:
+            await process.wait()
+        stderr = b"" if finished else await errors
+    finally:
+        errors.cancel()
     if (
-        process.returncode
+        (not finished and process.returncode)
         or not payload
         or payload.get("status") not in ("SUCCESS", None)
     ):
@@ -219,6 +235,9 @@ async def _claude_exchange(process: asyncio.subprocess.Process) -> dict[str, Any
         if event.get("type") == "assistant" and (
             report := obj(event.get("usage_report"))
         ):
+            if not obj(report.get("rate_limits")).get("limits"):
+                # Claude Code sometimes gives its limits only in the printed text.
+                return {**report, "text": str(result.get("result", ""))}
             return report
     raise ProviderError("Claude Code returned no structured usage report")
 
@@ -340,8 +359,27 @@ def fetch_agy(
             _agy_exchange,
             timeout,
             cancel,
+            environment=_no_browser_environment(),
         )
     )
+
+
+_BROWSER_LAUNCHERS = ("xdg-open", "x-www-browser", "www-browser", "sensible-browser")
+
+
+def _no_browser_environment() -> dict[str, str]:
+    """Background quota checks must never open an interactive sign-in page."""
+    shim = Path.home() / ".cache" / "agent-quota" / "no-browser"
+    shim.mkdir(parents=True, exist_ok=True)
+    for name in _BROWSER_LAUNCHERS:
+        launcher = shim / name
+        if not launcher.exists():
+            launcher.write_text("#!/bin/sh\nexit 1\n")
+            launcher.chmod(0o755)
+    environment = os.environ.copy()
+    environment["BROWSER"] = "false"
+    environment["PATH"] = f"{shim}{os.pathsep}{environment.get('PATH', '')}"
+    return environment
 
 
 async def _kiro_exchange(process: asyncio.subprocess.Process) -> str:
@@ -378,13 +416,15 @@ def fetch_kiro(
     )
 
 
-# Runs under Vibe's own Python, so the API key is found the way Vibe finds it (the
-# environment, then Vibe's .env file, then the system keyring) and never reaches
-# Agent Quota. It reads the same billing endpoints as Vibe's own plan and budget
+# Runs under Vibe's own Python, so the sign-in is found the way Vibe finds it (a
+# browser sign-in, or an API key from the environment, Vibe's .env file or the system
+# keyring) and never reaches Agent Quota. It reads the same billing endpoints as Vibe's own plan and budget
 # display and prints one JSON object: the response bodies, or an error code.
 _VIBE_BILLING = r"""
-import json, os, sys, urllib.error, urllib.request
+import asyncio, json, os, signal, sys, urllib.error, urllib.request
 from contextlib import closing
+
+BILLING = "https://api.mistral.ai/v1/billing/"
 
 def finish(**result):
     sys.stdout.write(json.dumps(result))
@@ -404,23 +444,43 @@ try:
     from vibe.utils.api_keys import resolve_api_key, uses_cli_oidc_credential
 except Exception:
     finish(error="unsupported")
+
+def browser_headers():
+    # Vibe renews its own sign-in here, under the lock its other processes use.
+    # Stopping between renewal and saving could sign the user out, so wait for it.
+    try:
+        from vibe.setup.auth._oidc_runtime import oidc_headers
+    except Exception:
+        finish(error="browser-sign-in")
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        return asyncio.run(oidc_headers(BILLING))
+    except Exception as error:
+        offline = getattr(error, "reason", None) == "network_error"
+        finish(error="network" if offline else "auth")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
 try:
     load_dotenv_values()
-    if uses_cli_oidc_credential("MISTRAL_API_KEY"):
-        finish(error="browser-sign-in")
-    if not os.environ.get("MISTRAL_API_KEY") and keyring_locked():
+    browser = uses_cli_oidc_credential("MISTRAL_API_KEY")
+    if (browser or not os.environ.get("MISTRAL_API_KEY")) and keyring_locked():
         finish(error="keyring")
-    key = resolve_api_key("MISTRAL_API_KEY")
+    key = None if browser else resolve_api_key("MISTRAL_API_KEY")
 except Exception:
     finish(error="keyring")
-if not key:
+if browser:
+    credentials = browser_headers()
+elif key:
+    credentials = {"Authorization": "Bearer " + key}
+else:
     finish(error="auth")
 bodies, statuses = {}, {}
 for name in ("subscription", "budget"):
     request = urllib.request.Request(
-        "https://api.mistral.ai/v1/billing/" + name,
+        BILLING + name,
         headers={
-            "Authorization": "Bearer " + key,
+            **credentials,
             "Accept": "application/json",
             "User-Agent": "agent-quota",
         },
@@ -437,7 +497,7 @@ finish(bodies=bodies, statuses=statuses)
 
 _VIBE_ERRORS = {
     "unsupported": "This Mistral Vibe version cannot report its budget",
-    "browser-sign-in": "Vibe budget needs an API key sign-in (run vibe --setup)",
+    "browser-sign-in": "Update Mistral Vibe to read its budget with a browser sign-in",
     "keyring": "Unlock the system keyring so Vibe's API key can be read",
     "auth": "Mistral Vibe authentication is required",
     "network": "Could not reach Mistral to read the Vibe budget",
@@ -504,6 +564,7 @@ def fetch_vibe(
             _vibe_exchange,
             timeout,
             cancel,
+            grace=3.0,
         )
     )
 
