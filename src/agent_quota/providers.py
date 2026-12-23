@@ -263,7 +263,7 @@ def claude_command(
 def fetch_claude(
     *,
     binary: str | None = None,
-    timeout: float = 12.0,
+    timeout: float = 45.0,  # Claude Code can take 15 s or more on a busy computer.
     cancel: Event | None = None,
     config_dir: Path | None = None,
 ) -> dict[str, Any]:
